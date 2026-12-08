@@ -1,0 +1,56 @@
+# Nav2 (navigation2) at repo HEAD, built from source on ROS 2 Rolling (Ubuntu 26.04),
+# CPU-only and headless, for an OSRR replication of
+# "The Marathon 2: A Navigation System" (Macenski et al., IROS 2020).
+#
+# Lean variant of the upstream ./Dockerfile (which is kept untouched): same base
+# (ros:rolling), but no underlay/CI tooling, BUILD_TESTING=OFF, Release, and the
+# packages that are not needed for the headless demo are skipped
+# (nav2_rviz_plugins, nav2_system_tests). Gazebo is not installed: the demo uses
+# nav2_loopback_sim; only the TurtleBot3 URDF of nav2_minimal_tb3_sim is extracted
+# from its .deb (its apt dependencies would pull ~950 Gazebo packages).
+#
+# Build (from the repo root; ~1 h on 3 cores):
+#   docker build -f docker/Dockerfile.demo -t osrr/ros-planning__navigation2:demo \
+#     --build-arg JOBS=3 --progress=plain .
+# Run the scaled-down "marathon" (waypoint laps for MARATHON_MIN sim-minutes):
+#   docker run --rm --cpus=3 --name osrr_nav2 -e ROS_DOMAIN_ID=337 \
+#     -e MARATHON_MIN=20 osrr/ros-planning__navigation2:demo
+#   -> prints "[demo] RESULT: PASS|FAIL" and a summary (distance, goals, recoveries,
+#      planner/controller timings).
+ARG FROM_IMAGE=ros:rolling-ros-base
+FROM $FROM_IMAGE
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG JOBS=3
+ENV PYTHONUNBUFFERED=1
+SHELL ["/bin/bash", "-c"]
+
+WORKDIR /opt/nav2_ws
+# package manifests first (cache rosdep layer)
+COPY --exclude=docker . /tmp/src_all
+RUN mkdir -p manifests && cd /tmp/src_all && \
+    find . -name package.xml -not -path "./nav2_rviz_plugins/*" -not -path "./nav2_system_tests/*" \
+      | xargs cp --parents -t /opt/nav2_ws/manifests && rm -rf /tmp/src_all
+RUN apt-get update && rosdep update --rosdistro $ROS_DISTRO && \
+    rosdep install -q -y --from-paths manifests --ignore-src \
+      --skip-keys "slam_toolbox ros_gz_bridge ros_gz_sim nav2_minimal_tb4_sim nav2_minimal_tb3_sim \
+                   diff_drive_controller joint_state_broadcaster nav2_rviz_plugins nav2_system_tests rviz2 rviz_common rviz_default_plugins" && \
+    apt-get install -y --no-install-recommends python3-yaml ros-$ROS_DISTRO-robot-state-publisher && \
+    cd /tmp && apt-get download ros-$ROS_DISTRO-nav2-minimal-tb3-sim && \
+    dpkg -x ros-$ROS_DISTRO-nav2-minimal-tb3-sim_*.deb / && rm -f /tmp/*.deb && \
+    rm -rf /var/lib/apt/lists/*
+
+# full source
+COPY --exclude=docker --exclude=nav2_rviz_plugins --exclude=nav2_system_tests . src/navigation2
+RUN rm -rf manifests && \
+    source /opt/ros/$ROS_DISTRO/setup.bash && \
+    MAKEFLAGS=-j$JOBS colcon build --parallel-workers 1 \
+      --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+      --event-handlers console_cohesion+ && \
+    rm -rf build log
+
+COPY docker/demo /opt/demo
+RUN chmod +x /opt/demo/*.sh /opt/demo/*.py && \
+    echo 'source /opt/nav2_ws/install/setup.bash' >> /root/.bashrc
+ENV ROS_DOMAIN_ID=337 MARATHON_MIN=20 FASTDDS_DEFAULT_PROFILES_FILE=/opt/demo/fastdds.xml
+CMD ["/opt/demo/run_marathon.sh"]
